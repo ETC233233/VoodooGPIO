@@ -1,0 +1,82 @@
+name: FX607 GPIO IRQ R1 (experimental)
+on:
+  push:
+    branches: [fx607-irq-r1]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    steps:
+      - name: Check out experimental GPIO
+        uses: actions/checkout@v4
+        with:
+          path: source/Dependencies/VoodooGPIO
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check out pinned MacKernelSDK
+        uses: actions/checkout@v4
+        with:
+          repository: acidanthera/MacKernelSDK
+          ref: 3f750085caa17ec3a7880f11c11bf4f48cd6a164
+          path: source/MacKernelSDK
+          persist-credentials: false
+      - name: Verify source and build Release x86_64
+        shell: bash
+        working-directory: source/Dependencies/VoodooGPIO
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/gpio-output" "$RUNNER_TEMP/gpio-build"
+          git merge-base --is-ancestor fc651c9ef5b805b89f73131725715e49ba591445 HEAD
+          test "$(git hash-object VoodooGPIO/VoodooGPIOIntel.cpp)" = 51c9c0331ba66193b6208792bbbbb3dd02ebc911
+          test "$(git hash-object VoodooGPIO/VoodooGPIOIntel.hpp)" = b7348bc1d301c8080d5146bde27121536523eed8
+          test -f ../../MacKernelSDK/Library/x86_64/libkmod.a
+          test -f ../../MacKernelSDK/Headers/IOKit/IOLocks.h
+          {
+            git rev-parse HEAD
+            git -C ../../MacKernelSDK rev-parse HEAD
+            xcodebuild -version
+            uname -m
+          } | tee "$RUNNER_TEMP/gpio-output/environment.txt"
+          xcodebuild -list -project VoodooGPIO.xcodeproj
+          xcodebuild -project VoodooGPIO.xcodeproj -target VoodooGPIO -configuration Release \
+            ARCHS=x86_64 ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            CONFIGURATION_BUILD_DIR="$RUNNER_TEMP/gpio-build" build 2>&1 | tee "$RUNNER_TEMP/gpio-output/build.log"
+      - name: Validate kext identity, architecture and Raptor Lake support
+        shell: bash
+        run: |
+          set -euo pipefail
+          kext="$RUNNER_TEMP/gpio-build/VoodooGPIO.kext"
+          bin="$kext/Contents/MacOS/VoodooGPIO"
+          plist="$kext/Contents/Info.plist"
+          test -f "$bin"
+          test "$(lipo -archs "$bin")" = x86_64
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")" = org.coolstar.VoodooGPIO
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$plist")" = 1.1.5
+          test "$(/usr/libexec/PlistBuddy -c 'Print :IOKitPersonalities:VoodooGPIORaptorLakeS:IOClass' "$plist")" = VoodooGPIORaptorLakeS
+          test "$(/usr/libexec/PlistBuddy -c 'Print :IOKitPersonalities:VoodooGPIORaptorLakeS:IONameMatch:0' "$plist")" = INTC1085
+          strings -a "$bin" > "$RUNNER_TEMP/gpio-symbols.txt"
+          grep -Fx 'VoodooGPIORaptorLakeS' "$RUNNER_TEMP/gpio-symbols.txt"
+          {
+            file "$bin"
+            lipo -info "$bin"
+            dwarfdump --uuid "$bin"
+            shasum -a 256 "$bin" "$plist"
+            /usr/libexec/PlistBuddy -c 'Print :OSBundleLibraries' "$plist"
+            otool -L "$bin"
+            codesign -dv --verbose=4 "$kext" 2>&1 || true
+          } | tee "$RUNNER_TEMP/gpio-output/verification.txt"
+          ditto -c -k --keepParent "$kext" "$RUNNER_TEMP/gpio-output/VoodooGPIO-FX607-R1.zip"
+          (cd "$RUNNER_TEMP/gpio-output" && shasum -a 256 VoodooGPIO-FX607-R1.zip > SHA256SUMS.txt)
+      - name: Upload experimental kext and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: FX607-GPIO-IRQ-R1
+          path: ${{ runner.temp }}/gpio-output/
+          if-no-files-found: warn
+          retention-days: 14

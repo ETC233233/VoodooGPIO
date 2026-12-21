@@ -1,0 +1,93 @@
+name: FX607 VoodooI2C IRQ R2 (experimental)
+on:
+  push:
+    branches: [fx607-i2c-r2]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: experiment
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: VoodooI2C/VoodooI2C
+          ref: e3ac3ed207170c39db88d6a67a76cc9fd3a1895a
+          submodules: recursive
+          path: source
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: acidanthera/MacKernelSDK
+          ref: 3f750085caa17ec3a7880f11c11bf4f48cd6a164
+          path: source/MacKernelSDK
+          persist-credentials: false
+      - name: Apply R2 patch and bootstrap pinned VoodooInput SDK
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/i2c-output"
+          f=VoodooI2C/VoodooI2C/VoodooI2CDevice/VoodooI2CDeviceNub.cpp
+          test "$(git hash-object "$f")" = 715cb73cfa57ba73d2906663dc9345ceeee4916e
+          git apply --check ../experiment/experiments/i2c-irq-r2.patch
+          git apply ../experiment/experiments/i2c-irq-r2.patch
+          git diff --check
+          test "$(git hash-object "$f")" = c01774754c76eaae7a07a4ed7412669d8268f94d
+          for configuration in Debug Release; do
+            upper="$(printf '%s' "$configuration" | tr '[:lower:]' '[:upper:]')"
+            curl --fail --location --retry 2 "https://github.com/acidanthera/VoodooInput/releases/download/1.1.6/VoodooInput-1.1.6-${upper}.zip" -o "$RUNNER_TEMP/input-${upper}.zip"
+            mkdir -p "Dependencies/VoodooInput/$configuration"
+            ditto -x -k "$RUNNER_TEMP/input-${upper}.zip" "Dependencies/VoodooInput/$configuration"
+            test -d "Dependencies/VoodooInput/$configuration/VoodooInput.kext"
+          done
+          test -f Dependencies/VoodooInput/Debug/VoodooInput.kext/Contents/Resources/VoodooInputMultitouch/VoodooInputMessages.h
+          git diff | tee "$RUNNER_TEMP/i2c-output/source-diff.txt"
+      - name: Compare original official VoodooI2C binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/i2c-original" "$RUNNER_TEMP/i2c-output"
+          curl --fail --location --retry 2 https://github.com/VoodooI2C/VoodooI2C/releases/download/v2.9.1/VoodooI2C-2.9.1-RELEASE.zip -o "$RUNNER_TEMP/i2c-original.zip"
+          ditto -x -k "$RUNNER_TEMP/i2c-original.zip" "$RUNNER_TEMP/i2c-original"
+          bin="$(find "$RUNNER_TEMP/i2c-original" -path '*/VoodooI2C.kext/Contents/MacOS/VoodooI2C' -type f -print -quit)"
+          test -n "$bin"
+          { dwarfdump --uuid "$bin"; shasum -a 256 "$bin"; } | tee "$RUNNER_TEMP/i2c-output/official-baseline.txt"
+      - name: Build Release x86_64
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcodebuild -workspace VoodooI2C.xcworkspace -scheme VoodooI2C -derivedDataPath "$RUNNER_TEMP/i2c-build" -jobs 1 -configuration Release ARCHS=x86_64 ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO 2>&1 | tee "$RUNNER_TEMP/i2c-output/build.log"
+      - name: Validate and export main binary only
+        shell: bash
+        run: |
+          set -euo pipefail
+          kext="$RUNNER_TEMP/i2c-build/Build/Products/Release/VoodooI2C.kext"
+          bin="$kext/Contents/MacOS/VoodooI2C"
+          plist="$kext/Contents/Info.plist"
+          test -f "$bin"
+          test "$(lipo -archs "$bin")" = x86_64
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")" = com.alexandred.VoodooI2C
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$plist")" = 2.9.1
+          {
+            file "$bin"
+            dwarfdump --uuid "$bin"
+            shasum -a 256 "$bin"
+            /usr/libexec/PlistBuddy -c 'Print :OSBundleLibraries' "$plist"
+          } | tee "$RUNNER_TEMP/i2c-output/verification.txt"
+          cp "$bin" "$RUNNER_TEMP/i2c-output/VoodooI2C"
+      - name: Upload logs and experimental executable only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: FX607-I2C-IRQ-R2
+          path: ${{ runner.temp }}/i2c-output/
+          retention-days: 14
+          if-no-files-found: warn

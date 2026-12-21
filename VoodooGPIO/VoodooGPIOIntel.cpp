@@ -284,15 +284,19 @@ void VoodooGPIOIntel::intel_gpio_irq_mask_unmask(unsigned pin, bool mask) {
         reg = community->regs + community->ie_offset + gpp * 4;
         is = community->regs + community->is_offset + gpp * 4;
 
-        /* Clear interrupt status first to avoid unexpected interrupt */
-        writel(static_cast<UInt32>(BIT(gpp_offset)), is);
-
-        value = readl(reg);
-        if (mask)
-            value &= ~BIT(gpp_offset);
-        else
-            value |= BIT(gpp_offset);
-        writel(value, reg);
+        // A level-triggered event source can mask from interrupt context.
+        // Serialize per-pad read/modify/write operations across GPIO clients.
+        IOInterruptState state = IOSimpleLockLockDisableInterrupt(irqRegisterLock);
+        if (mask) {
+            value = readl(reg) & ~BIT(gpp_offset);
+            writel(value, reg);
+            writel(static_cast<UInt32>(BIT(gpp_offset)), is);
+        } else {
+            writel(static_cast<UInt32>(BIT(gpp_offset)), is);
+            value = readl(reg) | BIT(gpp_offset);
+            writel(value, reg);
+        }
+        IOSimpleLockUnlockEnableInterrupt(irqRegisterLock, state);
     }
 }
 
@@ -598,8 +602,16 @@ bool VoodooGPIOIntel::init(OSDictionary* properties) {
         return false;
 
     memset(&context, 0, sizeof(intel_pinctrl_context));
+    irqRegisterLock = IOSimpleLockAlloc();
+    return irqRegisterLock != nullptr;
+}
 
-    return true;
+void VoodooGPIOIntel::free() {
+    if (irqRegisterLock) {
+        IOSimpleLockFree(irqRegisterLock);
+        irqRegisterLock = nullptr;
+    }
+    IOService::free();
 }
 
 bool VoodooGPIOIntel::start(IOService *provider) {
@@ -857,22 +869,21 @@ void VoodooGPIOIntel::intel_gpio_pin_irq_handler(unsigned hw_pin) {
         return;
     }
 
-    unsigned long pending, enabled;
     IOVirtualAddress pending_address = community->regs + community->is_offset + pad_group->reg_num * 4;
-    pending = readl(pending_address);
-    enabled = readl(community->regs + community->ie_offset + pad_group->reg_num * 4);
-
-    /* Only interrupts that are enabled */
-    pending &= enabled;
-
-    if (!pending) {
-        return;
-    }
-
     int pad_group_i = hw_pin - pad_group->base;
-    if (!((pending >> pad_group_i) & 0x1)) {
+    UInt32 bit = static_cast<UInt32>(BIT(pad_group_i));
+
+    IOInterruptState state = IOSimpleLockLockDisableInterrupt(irqRegisterLock);
+    UInt32 pending = readl(pending_address);
+    UInt32 enabled = readl(community->regs + community->ie_offset + pad_group->reg_num * 4);
+    bool dispatch = (pending & enabled & bit) != 0;
+    // Acknowledge before the callback: its workloop may run and re-enable
+    // the pad before this function returns. Do not clear a newer event then.
+    if (dispatch)
+        writel(bit, pending_address);
+    IOSimpleLockUnlockEnableInterrupt(irqRegisterLock, state);
+    if (!dispatch)
         return;
-    }
 
     int community_i = hw_pin - community->pin_base;
     OSObject *owner = community->pinInterruptActionOwners[community_i];
@@ -882,8 +893,6 @@ void VoodooGPIOIntel::intel_gpio_pin_irq_handler(unsigned hw_pin) {
         handler(owner, refcon, this, pad_group_i + pad_group->gpio_base);
     }
 
-    /* Clear interrupt status */
-    writel(static_cast<UInt32>(BIT(pad_group_i)), pending_address);
 }
 
 /**
@@ -991,7 +1000,10 @@ IOReturn VoodooGPIOIntel::enableInterrupt(int pin) {
     unsigned communityidx = hw_pin - community->pin_base;
     if (community->pinInterruptActionOwners[communityidx]) {
         intel_gpio_irq_mask_unmask(hw_pin, false);
-        return getProvider()->enableInterrupt(0);
+        IOReturn ret = getProvider()->enableInterrupt(0);
+        if (ret != kIOReturnSuccess)
+            intel_gpio_irq_mask_unmask(hw_pin, true);
+        return ret;
     }
     return kIOReturnNoInterrupt;
 }
@@ -1004,8 +1016,10 @@ IOReturn VoodooGPIOIntel::disableInterrupt(int pin) {
     if (hw_pin < 0)
         return kIOReturnNoInterrupt;
 
+    // IRQ 0 belongs to the entire GPIO controller. The parent is
+    // unregistered by the existing last-client teardown, never per pad.
     intel_gpio_irq_mask_unmask(hw_pin, true);
-    return getProvider()->disableInterrupt(0);
+    return kIOReturnSuccess;
 }
 
 /**
@@ -1019,8 +1033,9 @@ IOReturn VoodooGPIOIntel::setInterruptTypeForPin(int pin, int type) {
         return kIOReturnNoInterrupt;
 
     unsigned communityidx = hw_pin - community->pin_base;
+    if (!intel_gpio_irq_set_type(hw_pin, type))
+        return kIOReturnError;
     community->interruptTypes[communityidx] = type;
-    intel_gpio_irq_set_type(hw_pin, type);
     return kIOReturnSuccess;
 }
 

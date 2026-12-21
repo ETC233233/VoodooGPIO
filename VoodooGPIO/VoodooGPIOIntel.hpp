@@ -176,6 +176,7 @@ protected:
  private:
     struct intel_pinctrl_context context;
     UInt32 nInactiveCommunities;
+    IOSimpleLock *irqRegisterLock = nullptr;
 
     struct intel_community *intel_get_community(unsigned pin);
     struct intel_padgroup *intel_community_get_padgroup(struct intel_community *community, unsigned pin);
@@ -219,6 +220,7 @@ protected:
     IOReturn setInterruptTypeForPin(int pin, int type) override;
 
     bool init(OSDictionary* properties) override;
+    void free() override;
 
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
